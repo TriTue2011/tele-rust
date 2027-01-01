@@ -6,7 +6,7 @@
 //!   Riêng `GET /health` không cần token.
 //! - 120 yêu cầu/phút cho token (cửa sổ trượt 60 giây, `RATE_LIMIT_PER_MINUTE`), chỉ đếm yêu cầu đã qua auth → 429 `RATE_LIMITED`.
 //!   Snapshot có hạn mức riêng bằng 3 lần giá trị trên để tải ảnh không chiếm lượt điều khiển cuộc gọi.
-//! - Thân JSON: rỗng = `{}`; > 400 000 byte → 400 «vượt 400 KB» (riêng `send_album` 64 MB); JSON hỏng → 400; không phải object → 400.
+//! - Thân JSON: rỗng = `{}`; > 400 000 byte → 400 «vượt 400 KB» (lệnh mang tệp base64: `send_album`, `send_media`, `send_voice`, `live/say` 64 MB tệp); JSON hỏng → 400; không phải object → 400.
 //! - Lỗi nghiệp vụ [`GwError`] → `{"error":{"code","message"}}` với đúng mã HTTP.
 //! - Kiểm tra TRƯỚC auth như FastAPI: đường lạ → 404 `{"detail":"Not Found"}`, sai phương thức → 405
 //!   `{"detail":"Method Not Allowed"}`, tham số đường dẫn số (`chat_id`, `file_id`) sai → 422 `{"detail":[…int_parsing…]}`.
@@ -44,8 +44,8 @@ use crate::ui_auth::{AuthError, UiAuth};
 const MAX_BODY_BYTES: usize = 400_000;
 /// Như `MAX_UPLOAD_BYTES` của chat_routes.py.
 const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
-/// Thân chùm ảnh: 64 MB tệp (trần của `album` trong chat/write.rs) đóng base64, cộng phần chữ như lệnh thường.
-const MAX_ALBUM_BYTES: usize = MAX_UPLOAD_BYTES / 3 * 4 + MAX_BODY_BYTES;
+/// Thân JSON mang tệp (chùm ảnh, tin thoại, tệp, tiếng phát vào cuộc gọi): 64 MB tệp như chat/write.rs đóng base64, cộng phần chữ như lệnh thường.
+const MAX_TEP_JSON_BYTES: usize = MAX_UPLOAD_BYTES / 3 * 4 + MAX_BODY_BYTES;
 const FILE_KINDS: [&str; 5] = ["photo", "video", "voice", "audio", "document"];
 
 pub struct RestConfig {
@@ -171,8 +171,8 @@ enum Kind {
     ChatGet,
     /// POST thân JSON → `ChatControl::handle(POST, …, body)`.
     ChatPost,
-    /// Như `ChatPost`, trần thân bằng tệp tải lên: chùm ảnh/tệp nằm trong JSON dạng base64.
-    ChatAlbum,
+    /// Như `ChatPost`, trần thân bằng tệp tải lên: nội dung tệp nằm trong JSON dạng base64.
+    ChatTep,
     Ui,
     /// POST tệp thô → `ChatControl::handle(POST, …, {"data_b64"})`.
     SendFile,
@@ -268,9 +268,9 @@ async fn body_dict(body: Body) -> Result<Value, GwError> {
     json_dict(&raw)
 }
 
-/// Chùm ảnh mang chính nội dung tệp (base64) trong thân JSON nên theo trần của tệp tải lên, không theo trần của lệnh thường.
-async fn album_dict(body: Body) -> Result<Value, GwError> {
-    let raw = to_bytes(body, MAX_ALBUM_BYTES).await.map_err(|_| GwError::bad_request("Album vượt 64 MB."))?;
+/// Lệnh mang chính nội dung tệp (base64) trong thân JSON thì theo trần của tệp tải lên, không theo trần của lệnh thường.
+async fn tep_dict(body: Body) -> Result<Value, GwError> {
+    let raw = to_bytes(body, MAX_TEP_JSON_BYTES).await.map_err(|_| GwError::bad_request("Tệp trong thân JSON vượt 64 MB."))?;
     json_dict(&raw)
 }
 
@@ -370,7 +370,7 @@ async fn handle(ctx: Arc<Ctx>, spec: Spec, req: Request) -> Response {
             Err(e) => Err(e),
             Ok(b) => ctx.chat.handle(parts.method.as_str(), &path, &query, b).await,
         },
-        Kind::Live(op) => match body_dict(body).await {
+        Kind::Live(op) => match if matches!(op, LiveOp::Say) { tep_dict(body).await } else { body_dict(body).await } {
             Err(e) => Err(e),
             Ok(mut b) => {
                 if let Some(acc) = query_get(&query, "account").filter(|a| !a.is_empty()) {
@@ -391,7 +391,7 @@ async fn handle(ctx: Arc<Ctx>, spec: Spec, req: Request) -> Response {
             }
         },
         Kind::ChatGet => ctx.chat.handle("GET", &path, &query, Value::Null).await,
-        Kind::ChatAlbum => match album_dict(body).await {
+        Kind::ChatTep => match tep_dict(body).await {
             Err(e) => Err(e),
             Ok(b) => ctx.chat.handle("POST", &path, &query, b).await,
         },
@@ -764,7 +764,7 @@ fn router_with(ctx: Arc<Ctx>) -> Router {
         .route("/api/file/:file_id", route(get, s_id(ChatBytes, "file_id")))
         .route("/api/calltrace/:call_id", route(get, s(ChatBytes)));
     // Ghi, thân JSON → ChatControl.
-    for p in ["/api/send_message", "/api/send_media", "/api/send_voice", "/api/call", "/api/answer_call",
+    for p in ["/api/send_message", "/api/call", "/api/answer_call",
               "/api/hangup_call", "/api/audio/in", "/api/audio/upload", "/api/messages/edit", "/api/messages/delete",
               "/api/messages/forward", "/api/messages/react", "/api/resolve", "/api/translate", "/api/contacts/open",
               "/api/contacts/add", "/api/contacts/edit", "/api/contacts/remove", "/api/contacts/block", "/api/contacts/unblock",
@@ -776,7 +776,8 @@ fn router_with(ctx: Arc<Ctx>) -> Router {
               "/api/chats/:chat_id/leave"] {
         r = r.route(p, route(post, s_id(ChatPost, "chat_id")));
     }
-    r = r.route("/api/chats/:chat_id/send_album", route(post, s_id(ChatAlbum, "chat_id")));
+    r = r.route("/api/chats/:chat_id/send_album", route(post, s_id(ChatTep, "chat_id")));
+    r = r.route("/api/send_media", route(post, s(ChatTep))).route("/api/send_voice", route(post, s(ChatTep)));
     r = r.route("/api/chats/:chat_id/send_file", route(post, s_id(SendFile, "chat_id")));
     r = r.route("/api/wallpapers/upload", route(post, s(WallpaperUpload)));
     r = r.route("/api/wallpapers/pack", route(get, s(ChatGet))).route("/api/backgrounds", route(get, s(ChatGet))).route("/api/messages/reactions", route(get, s(ChatGet)))
@@ -1245,11 +1246,14 @@ mod tests {
         assert_eq!(send(&app, ok("POST", "/api/chats/5/send", over.clone())).await, want);
         assert_eq!((call.count(), chat.count()), (1, 0));
         // Chùm ảnh: ba ảnh camera 100 KB đóng base64 đã quá 400 KB, phải qua; quá 64 MB mới từ chối.
-        assert_eq!(send(&app, ok("POST", "/api/chats/5/send_album", over)).await.0, 200);
-        assert_eq!(chat.count(), 1);
-        let to = format!("{{\"a\":\"{}\"}}", "x".repeat(MAX_ALBUM_BYTES));
-        assert_eq!(send(&app, ok("POST", "/api/chats/5/send_album", to)).await, (400, err("BAD_REQUEST", "Album vượt 64 MB.")));
-        assert_eq!(chat.count(), 1);
+        for p in ["/api/chats/5/send_album", "/api/send_media", "/api/send_voice"] {
+            assert_eq!(send(&app, ok("POST", p, over.clone())).await.0, 200, "{p}");
+        }
+        assert_eq!(send(&app, ok("POST", "/api/live/say", over)).await.0, 200);
+        assert_eq!((call.count(), chat.count()), (2, 3));
+        let to = format!("{{\"a\":\"{}\"}}", "x".repeat(MAX_TEP_JSON_BYTES));
+        assert_eq!(send(&app, ok("POST", "/api/chats/5/send_album", to)).await, (400, err("BAD_REQUEST", "Tệp trong thân JSON vượt 64 MB.")));
+        assert_eq!(chat.count(), 3);
     }
 
     #[tokio::test]
