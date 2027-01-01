@@ -1,4 +1,4 @@
-# Hướng dẫn triển khai — tele-rust (`v0.7.52`)
+# Hướng dẫn triển khai — tele-rust (`v0.7.53`)
 
 ## 1. Yêu cầu hệ thống
 
